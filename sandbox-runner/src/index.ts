@@ -393,7 +393,7 @@ const worker = {
             typeof data.prompt !== "string" ||
             data.prompt.length > 40000 ||
             (data.model && !validModel(data.model)) ||
-            (data.mode !== undefined && !["implement", "plan"].includes(data.mode)) ||
+            (data.mode !== undefined && !["implement", "plan", "assess"].includes(data.mode)) ||
             (data.followUp !== undefined && typeof data.followUp !== "boolean")
           )
             throw new Error("Invalid run request.");

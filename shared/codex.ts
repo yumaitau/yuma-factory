@@ -29,9 +29,10 @@ export type RunResult = {
   outputTokens?: number;
   accountStatus?: AccountStatus;
   outputUpdatedAt?: string;
-  // Untrusted agent output; lib/memory.ts and lib/plan.ts validate before use.
+  // Untrusted agent output; lib/memory.ts, lib/plan.ts, and lib/blueprint.ts validate before use.
   notes?: { learnings?: unknown; handoff?: unknown };
   plan?: unknown;
+  stageOutput?: unknown;
 };
 /** Legacy implementation-only results must not close issues or mark tickets done. */
 export function hasGreenCICompletion(result: RunResult): boolean {

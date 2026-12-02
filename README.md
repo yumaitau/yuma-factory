@@ -65,6 +65,17 @@ A ready issue that depends on another open issue waits until that issue closes. 
 
 Thread messages and memory are shared across agents but treated as untrusted context in prompts.
 
+## Factory Blueprints (workflows as code)
+
+On the **Blueprints** page (or over `/api/v1/blueprints` and MCP), define software factory workflows as declarative YAML rather than hardcoding flow logic into prompts:
+
+- **Stages**: discrete stations (`triage`, `spec`, `implement`, `handoff`, etc.) with focused prompts and execution modes (`assess` read-only, `plan`, or `implement`).
+- **Semantic transitions**: conditional `to` / `when` rules evaluated by the coordinating agent (including fast-track skips and revision loops like `spec -> spec` on feedback), plus an explicit **foreman escape hatch** (`override: true` with rationale) when requester instructions or agent judgment justify stepping outside the declared graph. An empty blueprint (`stages: {}`) acts as a pure dynamic orchestrator.
+- **Human gates**: explicit checkpoints (`within` or `after` a stage, or on a specific transition) that pause work until a person approves, requests changes with feedback, or rejects. Pending gates block automatic pickup until decided.
+- **Decoupled workers**: `workers` define provider, model, base prompt, sandbox mode, and context mode (`shared` vs `fresh`) independently of stages, so multiple stages can share a worker's accumulated context or isolate across distinct workers.
+- **Base templates & inheritance**: reusable base blueprints (`standard-4-stage`, `schema-gated`, `direct-implement`, `dynamic-orchestrator`, or custom org templates) can be extended per project with `extends: <base-slug>`.
+- **Live visualization, bottlenecks & benchmarking**: the Blueprints page renders the stage graph with live queue depths, bottleneck highlights, per-stage latency/token/gate/override metrics, and version-by-version benchmark tables.
+
 ## Morning digest (optional)
 
 After 07:00 Sydney time, the cron sends one daily email summarising unfinished tickets and open Factory PRs through [PaperBoy](https://github.com/yumaitau/paperboy), a self-hosted transactional email service. Set `PAPERBOY_API_URL`, `PAPERBOY_API_KEY` and `PAPERBOY_FROM` to enable it. Recipients are `PAPERBOY_DIGEST_TO`, or every user on an allowed domain.

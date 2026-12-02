@@ -24,6 +24,8 @@ import { recordPrompt } from '@/lib/run-activities';
 import { ACTIVITY_LIMITS } from '@/lib/run-session';
 import { failureKind, type RetryRequest } from '@/lib/run-retry';
 import { logFailure } from '@/lib/failure-log';
+import { blueprintStageInstructions, initialBlueprintStage } from '@/lib/blueprint';
+import { getProjectBlueprint, handleBlueprintStageCompletion, ticketBlueprintContext } from '@/lib/blueprint-store';
 
 export async function startCodexRun(
   ticketId: string,
@@ -50,13 +52,50 @@ export async function startCodexRun(
     throw new Error("Ticket or agent is unavailable.");
   // Check installation permissions before claiming a ticket or subscription.
   const githubToken = await getInstallationToken(context.installation.installationId, true, context.project.repoId);
-  const mode = isPlanTicket(context.ticket) ? "plan" : "implement";
+  // Resolve the project's active Factory Blueprint (if any). Empty/dynamic blueprints fall back cleanly to default mode.
+  const projectBlueprint = await getProjectBlueprint(db, context.project.id);
+  const activeBlueprint = projectBlueprint && !projectBlueprint.resolved.isDynamic ? projectBlueprint : null;
+  let mode: 'implement' | 'plan' | 'assess' = isPlanTicket(context.ticket) ? 'plan' : 'implement';
+  let blueprintId: string | null = null;
+  let blueprintVersion: number | null = null;
+  let blueprintStage: string | null = null;
+  let blueprintWorker: string | null = null;
+  let blueprintBlock: string | undefined;
+  let effectiveModelId = modelId;
+  let effectiveProvider = isProvider(agent.provider) ? agent.provider : null;
+
+  if (activeBlueprint && !isPlanTicket(context.ticket)) {
+    const resolved = activeBlueprint.resolved;
+    const candidateStage = context.ticket.blueprintStage && context.ticket.blueprintStage !== 'end' && resolved.stages[context.ticket.blueprintStage]
+      ? context.ticket.blueprintStage
+      : initialBlueprintStage(resolved);
+    if (candidateStage && resolved.stages[candidateStage]) {
+      const stageDef = resolved.stages[candidateStage];
+      const workerDef = resolved.workers[stageDef.worker];
+      blueprintId = activeBlueprint.row.id;
+      blueprintVersion = activeBlueprint.row.version;
+      blueprintStage = stageDef.id;
+      blueprintWorker = stageDef.worker;
+      mode = stageDef.mode;
+      // Worker definitions are decoupled from stages: provider & model flow from the worker unless pinned on the agent.
+      if (!effectiveProvider && workerDef?.provider) effectiveProvider = workerDef.provider;
+      if (effectiveModelId === 'codex-default' && workerDef?.model && validModel(workerDef.model)) effectiveModelId = workerDef.model;
+      const bpContext = await ticketBlueprintContext(db, ticketId, stageDef.worker, workerDef?.context ?? 'shared');
+      blueprintBlock = blueprintStageInstructions({
+        blueprint: resolved,
+        stageId: stageDef.id,
+        priorArtifacts: bpContext.priorArtifacts,
+        gateFeedback: bpContext.gateFeedback,
+      });
+    }
+  }
+
   // Pre-run hydrate: ranked memory plus the epic's goal, siblings and thread.
   const memory = await memoriesForTicket(db, context.project.id, `${context.ticket.title}\n${context.ticket.body ?? ""}`);
   const epic = await epicContext(db, context.ticket);
   const prompt = buildRunPrompt({
     mode, issueNumber: context.ticket.githubIssueNumber, title: context.ticket.title, body: context.ticket.body,
-    agentPrompt: agent.systemPrompt, memoryBlock: memory.block,
+    agentPrompt: agent.systemPrompt, memoryBlock: memory.block, blueprintBlock,
     epic: epic && (options?.withholdEpicText ? { ...epic.epic, title: null, body: null } : epic.epic), siblings: epic?.siblings, thread: epic?.thread,
     followUp: followUp && { body: followUp.prompt, continuing: !!followUp.branchName },
     retry: retry && { attempt: retry.attempt, failure: retry.failure, continuing: !!retry.branchName },
@@ -65,12 +104,13 @@ export async function startCodexRun(
   const continued = followUp ?? retry;
   const branchName = continued?.branchName ?? `factory/ticket-${context.ticket.githubIssueNumber}-${runId.slice(-8)}`;
   // A pinned provider keeps a provider-specific model off the other CLI.
-  const account = await claimAccount(userId, runId, db, isProvider(agent.provider) ? agent.provider : null);
+  const account = await claimAccount(userId, runId, db, effectiveProvider);
   let inserted = false;
   let dispatched = false;
   try {
-    if (!await claimRun(db, { id: runId, ticketId, agentId, userId, accountId: account.id, modelId, mode,
-      branchName, parentRunId: continued?.parentRunId, attempt: retry?.attempt }, options))
+    if (!await claimRun(db, { id: runId, ticketId, agentId, userId, accountId: account.id, modelId: effectiveModelId, mode,
+      branchName, parentRunId: continued?.parentRunId, attempt: retry?.attempt,
+      blueprintId, blueprintVersion, blueprintStage, blueprintWorker }, options))
       throw new Error('Ticket or agent is already busy, completed, blocked or unavailable.');
     inserted = true;
     // Usage tracking is advisory; it must never block a run from starting.
@@ -86,7 +126,7 @@ export async function startCodexRun(
       // An existing branch normally means recovery, which skips coding; a follow-up still codes.
       followUp: !!continued?.branchName && !retry?.recheck,
       githubToken,
-      model: modelId === "codex-default" ? undefined : modelId,
+      model: effectiveModelId === "codex-default" ? undefined : effectiveModelId,
       mode,
       prompt,
       prTitle: context.ticket.title.slice(0, 200),
@@ -220,7 +260,7 @@ export async function completeCodexRun(runId: string, result: RunResult) {
   let completedLabels: string[] | undefined;
   let completionNote: string | undefined;
   // An adversarially confirmed "already done" closes the ticket like green CI, with no PR to merge.
-  const ciComplete = run.mode !== 'plan' && (hasGreenCICompletion(result) || (result.status === 'succeeded' && result.alreadyDone === true));
+  const ciComplete = run.mode === 'implement' && (hasGreenCICompletion(result) || (result.status === 'succeeded' && result.alreadyDone === true));
   if (ciComplete) {
     await db.update(runs).set({ log: result.alreadyDone ? `Work already done; applying ${LABELS.done}.`
       : `CI green; updating GitHub issue, merging low-risk PRs, and applying ${LABELS.done}.`,
@@ -316,6 +356,13 @@ async function afterRun(run: typeof runs.$inferSelect, result: RunResult, ciComp
       })],
     ['plan', () => run.mode !== 'plan' || result.status !== 'succeeded' ? Promise.resolve()
       : storePlan(db, { ticket: context.ticket, runId: run.id, raw: result.plan })],
+    ['blueprint', () => !run.blueprintId || !run.blueprintStage ? Promise.resolve()
+      : handleBlueprintStageCompletion(db, {
+        run: { ...run, inputTokens: result.inputTokens ?? run.inputTokens, outputTokens: result.outputTokens ?? run.outputTokens },
+        rawStageOutput: result.stageOutput,
+        status: result.status,
+        ciComplete,
+      })],
   ];
   for (const [name, step] of steps) {
     try {

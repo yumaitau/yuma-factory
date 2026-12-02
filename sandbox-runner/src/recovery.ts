@@ -9,8 +9,8 @@ export type RunRequest = {
   prTitle: string;
   issueNumber: number;
   model?: string;
-  // Plan runs propose a work breakdown; they never publish code.
-  mode?: 'implement' | 'plan';
+  // Plan runs propose a work breakdown; assess runs execute read-only blueprint stages (triage, spec, handoff).
+  mode?: 'implement' | 'plan' | 'assess';
   // A follow-up codes on an existing branch; without it an existing branch means recovery.
   followUp?: boolean;
 };

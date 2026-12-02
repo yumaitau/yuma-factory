@@ -29,6 +29,9 @@ export type WorkCard = {
   runFollowUp?: boolean;
   // Checks recorded for the latest run, judged against its PR's current head (lib/review-evidence.ts).
   evidence?: EvidenceGate | null;
+  // Current Factory Blueprint stage and any pending human gate holding this ticket.
+  blueprintStage?: string | null;
+  pendingGate?: { id: string; stage: string; question: string } | null;
 };
 
 // Attention and review lead. Integrated is last so a closed issue is not the headline.
@@ -83,6 +86,8 @@ export function reviewEvidence(card: WorkCard): EvidenceGate | null {
 export function workLane(card: WorkCard) {
   if (card.runStatus === 'running' || card.stage === 'in_progress') return card.waitingReason ? 'waiting' : 'running';
   if (card.stage === 'done' || card.githubState !== 'open') return 'done';
+  // An explicit blueprint human gate holds the ticket in Review until a person decides.
+  if (card.pendingGate) return 'review';
   // A failure waits in Queued while it has automatic retries left.
   if (card.runStatus === 'failed') return scheduledRetry(card) ? 'queued' : 'attention';
   if (card.stage === 'review' || card.runStatus === 'succeeded') {
@@ -114,6 +119,9 @@ export function ciLabel(card: WorkCard) {
 
 export function workReason(card: WorkCard) {
   const lane = workLane(card);
+  if (card.pendingGate && lane === 'review') {
+    return `Human gate (${card.pendingGate.stage}): ${card.pendingGate.question}`;
+  }
   const gate = reviewEvidence(card);
   if (gate && gate.state !== 'ready' && (lane === 'waiting' || lane === 'attention')) {
     if (gate.state === 'pending' || gate.state === 'unchecked') return `Run completed. ${gate.reason}`;

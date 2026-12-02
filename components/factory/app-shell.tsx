@@ -10,6 +10,7 @@ import { requireSession } from "@/lib/session";
 
 const NAV = [
   { href: "/work", label: "Work" },
+  { href: "/blueprints", label: "Blueprints" },
   { href: "/", label: "Projects" },
   { href: "/plans", label: "Plans" },
   { href: "/memory", label: "Memory" },

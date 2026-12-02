@@ -57,6 +57,8 @@ export async function automationCandidates(db: Db, agentId: string | string[], l
       sql`exists (select 1 from json_each(case when json_valid(${tickets.labels}) then ${tickets.labels} else '[]' end) where lower(value) in (lower(${label}), ${LABELS.plan}))`,
       // Subtasks wait until every ticket they build on is closed.
       sql`not exists (select 1 from ticket_dependencies d join tickets blocker on blocker.id = d.depends_on_ticket_id where d.ticket_id = ${tickets.id} and blocker.github_state = 'open')`,
+      // Tickets waiting on a blueprint human gate stay paused until a person approves or gives feedback.
+      sql`not exists (select 1 from blueprint_gates g where g.ticket_id = ${tickets.id} and g.status = 'pending')`,
       // A successful attempt must not make a second PR, and a failure is retried only while its
       // budget lasts (lib/run-retry.ts). A human requeue clears earlier attempts.
       or(

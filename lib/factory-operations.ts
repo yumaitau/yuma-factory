@@ -34,6 +34,17 @@ import { getGithubApp } from '@/lib/github';
 import { reviewContext, reviewState } from '@/lib/review-merge';
 import { MAX_PARALLEL_RUNS, PROVIDERS, validId, type AccountStatus, type RunResult } from '@/shared/codex';
 import { TICKET_RISKS } from '@/shared/ticket-risk';
+import { GATE_DECISIONS, type GateDecision } from '@/lib/blueprint';
+import {
+  assignProjectBlueprint,
+  decideBlueprintGate,
+  getBlueprintById,
+  getBlueprintMetrics,
+  listBlueprintGates,
+  listBlueprints,
+  overrideTicketBlueprintStage,
+  saveBlueprint,
+} from '@/lib/blueprint-store';
 
 export class FactoryApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -422,6 +433,102 @@ export async function runFactoryOperation(id: string, args: Record<string, unkno
       if (typeof maxRuns === 'number') await refused(() => setAccountMaxRuns(accountId, userId, maxRuns));
       if (typeof args.enabled === 'boolean') await refused(() => setAccountEnabled(accountId, userId, args.enabled as boolean));
       return { ok: true };
+    }
+    case 'listBlueprints': {
+      const items = await listBlueprints(await getDb());
+      return {
+        blueprints: items.map((item) => ({
+          id: item.id, slug: item.slug, name: item.name, description: item.description,
+          kind: item.kind, projectId: item.projectId, projectRepo: item.projectRepo,
+          extendsSlug: item.extendsSlug, version: item.version,
+          isDynamic: item.resolved?.isDynamic ?? false,
+          stages: item.resolved?.stageOrder ?? [],
+          workers: Object.keys(item.resolved?.workers ?? {}),
+          attachedProjects: item.attachedProjects,
+          resolveError: item.resolveError,
+          updatedAt: item.updatedAt.toISOString(),
+        })),
+      };
+    }
+    case 'getBlueprint': {
+      const blueprintId = idArg(args, 'blueprintId');
+      const db = await getDb();
+      const loaded = await getBlueprintById(db, blueprintId);
+      if (!loaded) throw new FactoryApiError(404, 'Blueprint not found.');
+      const metrics = await getBlueprintMetrics(db, blueprintId);
+      return {
+        blueprint: {
+          id: loaded.row.id, slug: loaded.row.slug, name: loaded.row.name,
+          description: loaded.row.description, kind: loaded.row.kind,
+          projectId: loaded.row.projectId, extendsSlug: loaded.row.extendsSlug,
+          version: loaded.row.version, yaml: loaded.row.yaml,
+          updatedAt: loaded.row.updatedAt.toISOString(),
+        },
+        resolved: loaded.resolved,
+        metrics,
+      };
+    }
+    case 'getBlueprintMetrics': {
+      const blueprintId = idArg(args, 'blueprintId');
+      const metrics = await getBlueprintMetrics(await getDb(), blueprintId);
+      if (!metrics) throw new FactoryApiError(404, 'Blueprint not found.');
+      return { metrics };
+    }
+    case 'saveBlueprint': {
+      const slug = stringArg(args, 'slug');
+      const yaml = typeof args.yaml === 'string' ? args.yaml : '';
+      if (!slug) throw new FactoryApiError(400, 'slug is required.');
+      if (!yaml.trim()) throw new FactoryApiError(400, 'yaml is required.');
+      const kind = stringArg(args, 'kind');
+      if (kind && kind !== 'base' && kind !== 'project') throw new FactoryApiError(400, 'kind must be base or project.');
+      const projectId = args.projectId === null ? null : stringArg(args, 'projectId');
+      if (projectId && !validId(projectId)) throw new FactoryApiError(400, 'Invalid projectId.');
+      const id = stringArg(args, 'id');
+      if (id && !validId(id)) throw new FactoryApiError(400, 'Invalid blueprint id.');
+      const saved = await userError(async () => saveBlueprint(await getDb(), {
+        id, slug, name: stringArg(args, 'name'), description: typeof args.description === 'string' ? args.description : undefined,
+        kind: (kind as 'base' | 'project' | undefined), projectId, yaml, userId,
+      }));
+      return {
+        blueprint: {
+          id: saved.row.id, slug: saved.row.slug, name: saved.row.name,
+          kind: saved.row.kind, version: saved.row.version, extendsSlug: saved.row.extendsSlug,
+        },
+        resolved: saved.resolved,
+      };
+    }
+    case 'assignProjectBlueprint': {
+      const projectId = idArg(args, 'projectId');
+      const rawBp = args.blueprintId;
+      if (rawBp !== null && (typeof rawBp !== 'string' || !validId(rawBp))) {
+        throw new FactoryApiError(400, 'blueprintId must be a valid blueprint id or null.');
+      }
+      await refused(async () => assignProjectBlueprint(await getDb(), projectId, rawBp));
+      return { ok: true, projectId, blueprintId: rawBp };
+    }
+    case 'listGates': {
+      const status = stringArg(args, 'status') === 'all' ? 'all' : 'pending';
+      return { gates: await listBlueprintGates(await getDb(), status) };
+    }
+    case 'decideGate': {
+      const gateId = idArg(args, 'gateId');
+      const decision = stringArg(args, 'decision');
+      if (!decision || !(GATE_DECISIONS as readonly string[]).includes(decision)) {
+        throw new FactoryApiError(400, `decision must be one of: ${GATE_DECISIONS.join(', ')}.`);
+      }
+      const feedback = typeof args.feedback === 'string' ? args.feedback : undefined;
+      return refused(async () => decideBlueprintGate(await getDb(), {
+        gateId, decision: decision as GateDecision, feedback, userId,
+      }));
+    }
+    case 'advanceTicketStage': {
+      const ticketId = idArg(args, 'ticketId');
+      const toStage = stringArg(args, 'toStage');
+      if (!toStage) throw new FactoryApiError(400, 'toStage is required.');
+      const reason = typeof args.reason === 'string' ? args.reason : '';
+      return refused(async () => overrideTicketBlueprintStage(await getDb(), {
+        ticketId, toStage, reason, userId,
+      }));
     }
     default:
       throw new FactoryApiError(404, 'Unknown operation.');

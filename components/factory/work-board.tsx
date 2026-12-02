@@ -159,6 +159,12 @@ export function WorkBoard({ cards, refreshedAt }: { cards: WorkCard[]; refreshed
                       {execution.label}{live && card.startedAt ? ` · ${Math.max(0, Math.floor((now - Date.parse(card.startedAt)) / 60_000))} min` : ''}
                     </span>
                     {session && <span className={cn(chip, session.tone === 'attention' ? 'border-status-attention/40 text-status-attention' : session.tone === 'review' && 'border-status-review/40 text-status-review')}>{session.label}</span>}
+                    {card.blueprintStage && card.blueprintStage !== 'end' && <Link draggable={false} href="/blueprints" className={cn(chip, 'hover:bg-muted hover:text-foreground')} title="Active Factory Blueprint stage">
+                      Stage: {card.blueprintStage}
+                    </Link>}
+                    {card.pendingGate && <Link draggable={false} href="/blueprints#gates" className={cn(chip, 'border-status-waiting/50 text-status-waiting hover:bg-muted')} title={card.pendingGate.question}>
+                      Human gate · {card.pendingGate.stage}
+                    </Link>}
                     {card.pullRequestUrl && <a draggable={false} className={cn(chip, 'hover:bg-muted hover:text-foreground')} href={card.pullRequestUrl} target="_blank" rel="noreferrer" aria-label={`Review PR (${prState})`}>
                       <PrIcon className={cn('size-3', prColor(prState))} aria-hidden />PR {prState}
                     </a>}

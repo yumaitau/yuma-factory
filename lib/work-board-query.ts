@@ -1,6 +1,6 @@
 import 'server-only';
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { agents, codexAccounts, projects, runs, ticketDependencies, tickets } from '@/db/schema';
+import { agents, blueprintGates, codexAccounts, projects, runs, ticketDependencies, tickets } from '@/db/schema';
 import { alias } from 'drizzle-orm/sqlite-core';
 import { getDb } from '@/lib/db';
 import { runWaitReason } from '@/lib/run-wait';
@@ -33,7 +33,8 @@ const lastActivity = sql<string | null>`(select type || ':' || created_at from r
 
 // A card needs a few columns. An issue body can hold 60,000 characters and a run log 100,000, so neither is read whole.
 const cardTicket = { id: tickets.id, title: tickets.title, githubIssueNumber: tickets.githubIssueNumber, projectId: tickets.projectId, htmlUrl: tickets.htmlUrl,
-  stage: tickets.stage, githubState: tickets.githubState, labels: tickets.labels, assignedAgentId: tickets.assignedAgentId, requeuedAt: tickets.requeuedAt };
+  stage: tickets.stage, githubState: tickets.githubState, labels: tickets.labels, assignedAgentId: tickets.assignedAgentId, requeuedAt: tickets.requeuedAt,
+  blueprintStage: tickets.blueprintStage };
 /** How much of a log's end is read to find its last line. */
 export const LOG_TAIL = 4_000;
 const cardRun = { id: runs.id, status: runs.status, mode: runs.mode, attempt: runs.attempt, failureKind: runs.failureKind, parentRunId: runs.parentRunId,
@@ -61,6 +62,13 @@ export async function workBoardCards(ticketId?: string, onBoard = false): Promis
     .innerJoin(blocker, eq(ticketDependencies.dependsOnTicketId, blocker.id))
     .where(and(eq(blocker.githubState, 'open'), ticketId ? eq(ticketDependencies.ticketId, ticketId) : undefined)).all();
   const evidence = await latestRunEvidence(db, ticketId);
+  const openGates = await db.select({ id: blueprintGates.id, ticketId: blueprintGates.ticketId, stage: blueprintGates.stage, question: blueprintGates.question })
+    .from(blueprintGates)
+    .where(and(eq(blueprintGates.status, 'pending'), ticketId ? eq(blueprintGates.ticketId, ticketId) : undefined))
+    .orderBy(desc(blueprintGates.createdAt))
+    .all();
+  const gateByTicket = new Map<string, { id: string; stage: string; question: string }>();
+  for (const gate of openGates) if (!gateByTicket.has(gate.ticketId)) gateByTicket.set(gate.ticketId, { id: gate.id, stage: gate.stage, question: gate.question });
   // A PR closed without merging ends that attempt; the ticket leaves the board until requeued.
   return rows.filter(({ ticket, run }) => !board || !(run?.pullRequestState === 'closed' && !(ticket.requeuedAt && ticket.requeuedAt > run.createdAt)))
     .map(({ ticket, repo, agent, run: latest, account, leased, activity }) => {
@@ -83,6 +91,8 @@ export async function workBoardCards(ticketId?: string, onBoard = false): Promis
       sessionState: run ? sessionState(run, type ? { type, createdAt: new Date(Number(at)) } : null, now) : null,
       runAttempt: run?.attempt ?? 1, runFailureKind: run?.failureKind ?? null, runFollowUp: !!run && isFollowUp(run),
       evidence: run?.pullRequestUrl ? evidenceGate((evidence.get(run.id) ?? []).map(evidenceFromRow), run.pullRequestHeadSha) : null,
+      blueprintStage: ticket.blueprintStage ?? null,
+      pendingGate: gateByTicket.get(ticket.id) ?? null,
     };
   });
 }

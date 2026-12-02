@@ -140,6 +140,8 @@ export const projects = sqliteTable(
     autoApprovePlans: integer("auto_approve_plans", { mode: "boolean" }).notNull().default(false),
     // Where a merged change is deployed from. Null hides the Deploy control; Factory builds no pipelines.
     deploymentTarget: text("deployment_target"),
+    // Active Factory Blueprint for this project (base template or project blueprint). Null = dynamic default.
+    blueprintId: text("blueprint_id"),
     createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
   },
@@ -202,6 +204,10 @@ export const tickets = sqliteTable(
     requeuedAt: integer("requeued_at", { mode: "timestamp" }),
     // Rotate rejected dispatches so old unstartable tickets cannot starve new work.
     dispatchCheckedAt: integer("dispatch_checked_at", { mode: "timestamp" }),
+    // Current Factory Blueprint stage (e.g. triage, spec, implement, handoff, end). Null when dynamic/unassigned.
+    blueprintStage: text("blueprint_stage"),
+    // When the ticket entered its current blueprint stage (for live queue & bottleneck metrics).
+    blueprintStageEnteredAt: integer("blueprint_stage_entered_at", { mode: "timestamp" }),
     createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
   },
@@ -214,6 +220,7 @@ export const tickets = sqliteTable(
     ),
     index("tickets_stage_idx").on(table.stage),
     index("tickets_agent_idx").on(table.assignedAgentId),
+    index("tickets_blueprint_stage_idx").on(table.blueprintStage),
   ],
 );
 
@@ -259,6 +266,11 @@ export const runs = sqliteTable(
     failureKind: text("failure_kind"),
     // Last seen head commit of pullRequestUrl. Evidence recorded on any other commit is stale.
     pullRequestHeadSha: text("pull_request_head_sha"),
+    // Blueprint context for this run (stage, decoupled worker name, blueprint id & version).
+    blueprintId: text("blueprint_id"),
+    blueprintVersion: integer("blueprint_version"),
+    blueprintStage: text("blueprint_stage"),
+    blueprintWorker: text("blueprint_worker"),
   },
   (table) => [
     index("runs_ticket_idx").on(table.ticketId),
@@ -576,4 +588,97 @@ export const apiKeys = sqliteTable(
     revokedAt: integer("revoked_at", { mode: "timestamp" }),
   },
   (table) => [uniqueIndex("api_keys_hash_uidx").on(table.hash), index("api_keys_user_idx").on(table.userId)],
+);
+
+/* -------------------------------------------------------------------------- */
+/* Factory Blueprints: stages, semantic transitions, human gates, metrics     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A Factory Blueprint as code (YAML).
+ * kind = 'base': reusable org/platform template that projects can use directly or extend via `extends`.
+ * kind = 'project': project-specific blueprint (optionally extending a base template).
+ */
+export const blueprints = sqliteTable(
+  "blueprints",
+  {
+    id: text("id").primaryKey(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    kind: text("kind").notNull().default("base"), // 'base' | 'project'
+    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    extendsSlug: text("extends_slug"),
+    yaml: text("yaml").notNull(),
+    version: integer("version").notNull().default(1),
+    createdByUserId: text("created_by_user_id"),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("blueprints_project_uidx").on(table.projectId),
+    index("blueprints_kind_idx").on(table.kind),
+  ],
+);
+
+/**
+ * An explicit human gate raised within or at the transition out of a blueprint stage.
+ * While status = 'pending', automation holds the ticket until a person approves, requests changes, or rejects.
+ */
+export const blueprintGates = sqliteTable(
+  "blueprint_gates",
+  {
+    id: text("id").primaryKey(),
+    ticketId: text("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    runId: text("run_id").references(() => runs.id, { onDelete: "set null" }),
+    blueprintId: text("blueprint_id").references(() => blueprints.id, { onDelete: "set null" }),
+    stage: text("stage").notNull(),
+    targetStage: text("target_stage"),
+    timing: text("timing").notNull().default("after"), // 'within' | 'after'
+    status: text("status").notNull().default("pending"), // 'pending' | 'approved' | 'changes_requested' | 'rejected'
+    question: text("question").notNull(),
+    artifact: text("artifact"),
+    approvers: text("approvers"), // JSON array of expected approver roles/teams
+    feedback: text("feedback"),
+    decidedByUserId: text("decided_by_user_id"),
+    decidedAt: integer("decided_at", { mode: "timestamp" }),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  },
+  (table) => [
+    index("blueprint_gates_ticket_idx").on(table.ticketId, table.createdAt),
+    index("blueprint_gates_status_idx").on(table.status, table.createdAt),
+    index("blueprint_gates_blueprint_idx").on(table.blueprintId, table.stage),
+  ],
+);
+
+/**
+ * Append-only audit & metrics ledger of blueprint stage transitions, stage artifacts,
+ * duration, token cost, and foreman overrides.
+ */
+export const blueprintTransitions = sqliteTable(
+  "blueprint_transitions",
+  {
+    id: text("id").primaryKey(),
+    ticketId: text("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    runId: text("run_id").references(() => runs.id, { onDelete: "set null" }),
+    blueprintId: text("blueprint_id").references(() => blueprints.id, { onDelete: "set null" }),
+    blueprintVersion: integer("blueprint_version"),
+    fromStage: text("from_stage"),
+    toStage: text("to_stage").notNull(),
+    worker: text("worker"),
+    ruleMatched: text("rule_matched"),
+    reason: text("reason").notNull().default(""),
+    summary: text("summary"),
+    artifact: text("artifact"),
+    overridden: integer("overridden", { mode: "boolean" }).notNull().default(false),
+    gateId: text("gate_id"),
+    durationMs: integer("duration_ms"),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
+  },
+  (table) => [
+    index("blueprint_transitions_ticket_idx").on(table.ticketId, table.createdAt),
+    index("blueprint_transitions_blueprint_idx").on(table.blueprintId, table.blueprintVersion, table.createdAt),
+  ],
 );

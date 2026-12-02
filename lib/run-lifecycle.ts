@@ -29,9 +29,13 @@ export function retryDue() {
 /** One transaction creates the run and claims both resources, or changes neither. */
 export async function claimRun(db: Db, input: {
   id: string; ticketId: string; agentId: string; userId: string; accountId: string;
-  modelId: string; mode: 'implement' | 'plan'; branchName?: string; parentRunId?: string; attempt?: number;
+  modelId: string; mode: 'implement' | 'plan' | 'assess'; branchName?: string; parentRunId?: string; attempt?: number;
+  blueprintId?: string | null; blueprintVersion?: number | null; blueprintStage?: string | null; blueprintWorker?: string | null;
 }, options?: { automationLabel: string; automationLeaseId: string }) {
-  const { id, ticketId, agentId, userId, accountId, modelId, mode, branchName = null, parentRunId = null, attempt = 1 } = input;
+  const {
+    id, ticketId, agentId, userId, accountId, modelId, mode, branchName = null, parentRunId = null, attempt = 1,
+    blueprintId = null, blueprintVersion = null, blueprintStage = null, blueprintWorker = null,
+  } = input;
   const eligible = and(
     eq(tickets.id, ticketId), eq(tickets.githubState, 'open'),
     sql`${tickets.stage} in ('intake', 'assigned', 'review')`,
@@ -41,6 +45,8 @@ export async function claimRun(db: Db, input: {
     sql`exists (select 1 from account_leases l where l.holder_id = ${id} and l.account_id = ${accountId} and l.created_at > unixepoch() - 600)`,
     sql`not exists (select 1 from runs r where r.status = 'running' and (r.ticket_id = ${ticketId} or r.agent_id = ${agentId}))`,
     sql`not exists (select 1 from ticket_dependencies d join tickets blocker on blocker.id = d.depends_on_ticket_id where d.ticket_id = ${ticketId} and blocker.github_state = 'open')`,
+    // Pending human gates block automatic pickup until a person approves or gives feedback.
+    sql`not exists (select 1 from blueprint_gates g where g.ticket_id = ${ticketId} and g.status = 'pending')`,
     ...(options ? [
       sql`${tickets.stage} in ('intake', 'assigned')`,
       // Any pool worker may take a ticket another pool worker held; a manual assignment stays pinned.
@@ -63,11 +69,16 @@ export async function claimRun(db: Db, input: {
     db.insert(runs).select(sql`select
       ${id}, ${ticketId}, ${agentId}, 'running', null, ${accountId}, ${userId},
       ${modelId}, ${mode}, '', null, null, null, null, 0, 0, ${createdAt}, null, ${createdAt},
-      ${branchName}, ${parentRunId}, null, ${attempt}, null, null
+      ${branchName}, ${parentRunId}, null, ${attempt}, null, null,
+      ${blueprintId}, ${blueprintVersion}, ${blueprintStage}, ${blueprintWorker}
       from ${tickets} where ${eligible}`).returning({ id: runs.id }),
     db.update(agents).set({ status: 'working', updatedAt: new Date() }).where(and(eq(agents.id, agentId), ownsRun)),
-    db.update(tickets).set({ stage: 'in_progress', assignedAgentId: agentId, updatedAt: new Date() })
-      .where(and(eq(tickets.id, ticketId), ownsRun)),
+    db.update(tickets).set({
+      stage: 'in_progress',
+      assignedAgentId: agentId,
+      ...(blueprintStage ? { blueprintStage, blueprintStageEnteredAt: sql`coalesce(${tickets.blueprintStageEnteredAt}, unixepoch())` } : {}),
+      updatedAt: new Date(),
+    }).where(and(eq(tickets.id, ticketId), ownsRun)),
   ]);
   return claimed.length > 0;
 }

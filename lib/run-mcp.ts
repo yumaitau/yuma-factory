@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { and, count, eq } from 'drizzle-orm';
-import { agentMessages, memoryEvents, runs } from '@/db/schema';
+import { agentMessages, blueprintGates, memoryEvents, runs } from '@/db/schema';
 import { getDb } from '@/lib/db';
 import { getEnv } from '@/lib/env';
 import { bearerToken } from '@/lib/factory-auth';
@@ -10,9 +10,10 @@ import { MEMORY_KINDS } from '@/lib/memory';
 import { captureLearnings, memoriesForTicket } from '@/lib/memory-store';
 import { getTicketWithContext } from '@/lib/queries';
 import { runIdFromAgentToken } from '@/lib/run-token';
+import { createBlueprintGate, getProjectBlueprint, ticketBlueprintHistory } from '@/lib/blueprint-store';
 
 // Per-run caps keep a confused or prompt-injected agent from flooding shared state.
-export const RUN_CHANNEL_LIMITS = { proposals: 10, posts: 8 };
+export const RUN_CHANNEL_LIMITS = { proposals: 10, posts: 8, gates: 3 };
 const PROTOCOL = '2025-03-26';
 
 const TOOLS = [
@@ -26,6 +27,10 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { body: { type: 'string' } }, required: ['body'], additionalProperties: false } },
   { name: 'factory_team_status', description: 'The epic goal and the current state of sibling tickets.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'factory_blueprint_status', description: 'Inspect the active Factory Blueprint: current stage, decoupled worker, outgoing transitions, human gates, and prior stage history for this ticket.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'factory_gate_request', description: `Raise an explicit mid-stage human gate to pause for teammate approval or clarification. At most ${RUN_CHANNEL_LIMITS.gates} per run.`,
+    inputSchema: { type: 'object', properties: { question: { type: 'string' }, artifact: { type: 'string' }, approvers: { type: 'array', items: { type: 'string' } } }, required: ['question'], additionalProperties: false } },
 ];
 
 type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: unknown };
@@ -116,6 +121,45 @@ async function callTool({ db, run, ticket, project }: Caller, name: string, args
     case 'factory_team_status': {
       const context = await epicContext(db, ticket);
       return context ? { epic: context.epic, siblings: context.siblings } : { epic: null, siblings: [], note: 'This ticket is not part of an epic.' };
+    }
+    case 'factory_blueprint_status': {
+      const active = await getProjectBlueprint(db, project.id);
+      const history = await ticketBlueprintHistory(db, ticket.id, 15);
+      if (!active || active.resolved.isDynamic) {
+        return { blueprint: null, mode: 'dynamic', currentStage: null, history: [] };
+      }
+      const currentStage = run.blueprintStage ?? ticket.blueprintStage ?? null;
+      return {
+        blueprint: { id: active.row.id, slug: active.row.slug, name: active.resolved.name, version: active.row.version },
+        currentStage,
+        worker: run.blueprintWorker ?? null,
+        stage: currentStage ? active.resolved.stages[currentStage] ?? null : null,
+        stages: active.resolved.stageOrder,
+        history: history.map((entry) => ({
+          fromStage: entry.fromStage, toStage: entry.toStage, ruleMatched: entry.ruleMatched,
+          reason: entry.reason, overridden: entry.overridden, at: entry.createdAt.toISOString(),
+        })),
+      };
+    }
+    case 'factory_gate_request': {
+      const [used] = await db.select({ value: count() }).from(blueprintGates).where(eq(blueprintGates.runId, run.id));
+      if ((used?.value ?? 0) >= RUN_CHANNEL_LIMITS.gates) throw new Error('Human gate limit reached for this run.');
+      const question = String(args.question ?? '').trim().slice(0, 2000);
+      if (question.length < 5) throw new Error('Gate question must be at least 5 characters.');
+      const approvers = Array.isArray(args.approvers)
+        ? args.approvers.filter((a): a is string => typeof a === 'string' && a.trim().length > 0).map((a) => a.trim().slice(0, 80)).slice(0, 10)
+        : [];
+      const gate = await createBlueprintGate(db, {
+        ticketId: ticket.id,
+        runId: run.id,
+        blueprintId: run.blueprintId ?? project.blueprintId ?? null,
+        stage: run.blueprintStage ?? ticket.blueprintStage ?? 'dynamic',
+        timing: 'within',
+        question,
+        artifact: typeof args.artifact === 'string' ? args.artifact.slice(0, 20_000) : null,
+        approvers,
+      });
+      return { ok: true, gateId: gate.id, status: gate.status };
     }
     default:
       throw new Error(`Unknown tool: ${name}`);

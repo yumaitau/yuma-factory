@@ -530,7 +530,7 @@ async function run() {
     }
     let existingPR;
     let existingBranch;
-    if (!req.probe && req.mode !== "plan") {
+    if (!req.probe && req.mode !== "plan" && req.mode !== "assess") {
       ({ pr: existingPR, branch: existingBranch, cloneBranch, publishBranch, resumeMain } = await findExistingRun(req, github, pages));
       pullRequestUrl = existingPR?.html_url;
       if (req.followUp && resumeMain)
@@ -718,13 +718,24 @@ async function run() {
     const summary = (existingBranch || resumeMain) && !req.followUp ? "Resumed the existing branch after a runner interruption." : await author(req.prompt);
     let steered = false;
     if (!req.probe && !resumeMain) while (await applyFollowUps()) steered = true;
+    const rawStageOutput = await readAgentJson("stage");
+    const stageOutput = rawStageOutput && typeof rawStageOutput === "object"
+      ? JSON.parse(redact(JSON.stringify(rawStageOutput)))
+      : undefined;
     if (req.mode === "plan") {
       // Planning inspects the repository and proposes subtasks; it never publishes.
       const plan = await readAgentJson("plan");
       if (!plan || typeof plan !== "object" || !Array.isArray(plan.tasks))
         throw failures.noPlan();
       await progress(`Plan proposed with ${plan.tasks.length} subtasks.`);
-      result = { status: "succeeded", plan: JSON.parse(redact(JSON.stringify(plan))) };
+      result = { status: "succeeded", plan: JSON.parse(redact(JSON.stringify(plan))), ...(stageOutput ? { stageOutput } : {}) };
+    } else if (req.mode === "assess") {
+      // Read-only blueprint stage (triage, spec, design, handoff): never publishes code or PRs.
+      const effectiveStage = stageOutput ?? { summary: summary || "Stage assessment completed." };
+      await progress(typeof effectiveStage.summary === "string" && effectiveStage.summary.trim()
+        ? effectiveStage.summary.trim().slice(0, 300)
+        : "Blueprint stage completed.");
+      result = { status: "succeeded", stageOutput: effectiveStage };
     } else if (!req.probe) {
       // Read the agent's changes as its own uid. Publish from a pristine root-only
       // clone so agent-controlled Git config, hooks and filters never see credentials.
@@ -1342,8 +1353,8 @@ async function run() {
         ciHeadSha = await supervise(pr);
       }
       // No CI on the PR, or work waiting on other issues: it waits in review with the issue open.
-      result = ciHeadSha && !heldOpen ? { status: "succeeded", pullRequestUrl, ciHeadSha, issueClosed: true }
-        : alreadyDone ? { status: "succeeded", alreadyDone: true } : { status: "succeeded", pullRequestUrl };
+      result = ciHeadSha && !heldOpen ? { status: "succeeded", pullRequestUrl, ciHeadSha, issueClosed: true, ...(stageOutput ? { stageOutput } : {}) }
+        : alreadyDone ? { status: "succeeded", alreadyDone: true, ...(stageOutput ? { stageOutput } : {}) } : { status: "succeeded", pullRequestUrl, ...(stageOutput ? { stageOutput } : {}) };
     } else result = { status: "succeeded" };
   } catch (e) {
     // Only a failure the supervisor classified keeps a phrase lib/run-retry.ts acts on.
@@ -1377,7 +1388,7 @@ async function run() {
     }
   }
   if (result.status === "succeeded")
-    activity({ type: "response", body: req.mode === "plan" || !pullRequestUrl ? lastStatus || "Run completed." : `${lastStatus}\n\nPull request: ${pullRequestUrl}`.trim() });
+    activity({ type: "response", body: req.mode === "plan" || req.mode === "assess" || !pullRequestUrl ? lastStatus || "Run completed." : `${lastStatus}\n\nPull request: ${pullRequestUrl}`.trim() });
   // The run token stops working once the app records this result, so send everything first.
   await drainActivities();
   await rememberTokens();

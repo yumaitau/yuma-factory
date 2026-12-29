@@ -1,5 +1,6 @@
 dangerouslyAllowAllBuilds: true
 overrides:
   glob@10.3.3: 10.5.0
+  ws@>=8.0.0 <8.23.4: 8.23.4
 patchedDependencies:
   '@opennextjs/cloudflare@1.20.11': patches/@opennextjs__cloudflare@1.20.11.patch
